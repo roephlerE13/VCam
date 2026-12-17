@@ -1,1 +1,130 @@
+name: Build CamGhost + IPA
 
+# Một job duy nhất: build CamGhost.dylib -> build app demo (hoặc tải IPA của bạn)
+# -> inject -> xuất cả 2 artifact. Cùng khuôn với ios-build.yml của template
+# (macos-latest + setup-xcode latest-stable + XcodeGen), chỉ thêm bước dylib/inject.
+#
+#   Actions -> "Build CamGhost + IPA" -> Run workflow
+#     ipa_url để trống  -> build app demo GhostCam rồi inject  (test hook end-to-end)
+#     ipa_url có link   -> tải IPA ĐÃ DECRYPT của app thật rồi inject
+#     binary_name       -> chỉ điền khi tên binary khác tên .app
+#
+# Artifact: CamGhost-dylib (cho TrollFools) + patched-ipa (file cài được)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Link IPA da decrypt (de trong = build app demo GhostCam)"
+        required: false
+        default: ""
+      binary_name:
+        description: "Ten binary trong .app (de trong = trung ten .app)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - "Tweak/**"
+      - "Scripts/**"
+      - ".github/workflows/build-all.yml"
+
+concurrency:
+  group: camghost-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build CamGhost + injected IPA
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          # ldid chỉ để ký ad-hoc; nếu formula không có thì codesign trong script lo
+          brew install ldid || echo "ldid khong cai duoc -> dung codesign"
+
+      - name: Resolve app name
+        id: app
+        run: |
+          set -euo pipefail
+          NAME=$(awk -F':' '/^name:/{gsub(/["[:space:]]/,"",$2); print $2; exit}' project.yml)
+          if [ -z "$NAME" ]; then echo "::error::Khong doc duoc 'name:' trong project.yml"; exit 1; fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "App: $NAME"
+
+      - name: Build CamGhost.dylib
+        run: |
+          set -euo pipefail
+          chmod +x Scripts/*.sh
+          bash Scripts/build_dylib.sh
+
+      - name: Verify dylib
+        run: |
+          set -euo pipefail
+          file build/CamGhost.dylib
+          lipo -info build/CamGhost.dylib
+          otool -D build/CamGhost.dylib
+          # nm -g (external), KHONG dung -U (undefined only) -> symbol xuat ra se khong hien
+          nm -g build/CamGhost.dylib | grep -i camghoststart \
+            || { echo "::error::Khong thay symbol CamGhostStart trong dylib"; exit 1; }
+
+      - name: Lay IPA nguon
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p input
+          if [ -n "${IPA_URL:-}" ]; then
+            echo "==> Tai IPA tu link"
+            curl -L --fail --retry 3 --retry-delay 2 -o input/app.ipa "$IPA_URL"
+          else
+            echo "==> Khong co link -> build app demo"
+            bash Scripts/build_ipa.sh
+            SRC=$(ls build/*-unsigned.ipa | head -1)
+            cp "$SRC" input/app.ipa
+          fi
+          ls -lh input/app.ipa
+
+      - name: Inject CamGhost vao IPA
+        env:
+          BIN_NAME: ${{ inputs.binary_name }}
+        run: |
+          set -euo pipefail
+          bash Scripts/inject_ipa.sh input/app.ipa "${BIN_NAME:-}"
+
+      - name: Upload CamGhost.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: CamGhost-dylib
+          path: build/CamGhost.dylib
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload IPA da inject
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched-ipa
+          path: out/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Ket qua
+        run: |
+          echo "### Xong" >> "$GITHUB_STEP_SUMMARY"
+          echo "- dylib: build/CamGhost.dylib" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh out/*.ipa >> "$GITHUB_STEP_SUMMARY"
